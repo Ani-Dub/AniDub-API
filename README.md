@@ -64,6 +64,11 @@ All `/dubs/*` endpoints require an `Authorization` header with the user's AniLis
 ## Discord Bot
 - The bot is started automatically with the API and handles user notifications for finished dubs.
 - Users can link their AniList account via the `/link` command in Discord.
+- The daily check also rechecks completed titles that users still track, including watching and completed AniList entries (Dropped entries are excluded).
+- If an English dub changes from completed to incomplete, or its released episode count decreases, linked users tracking it receive a correction DM with the old/new counts and next episode time when available.
+- Status changes are stored in `dub_status_changes` with before/after values, AnimeSchedule evidence, and notification delivery progress. Failed correction DMs retry on the next daily check; recipients already reached are skipped. History starts when this version is installed; earlier corrections cannot be reconstructed.
+- Completion requires an explicitly concluded English dub section or a confirmed final English episode with a past air time. Overall anime status, missing sections, and unrelated language schedules do not establish completion. Missing or unparseable data preserves existing status.
+- The new history table is created by the existing startup `sequelize.sync()`; no existing-table alteration is required.
 - **Important:** The Discord bot must be installed with the following settings:
   - **Context:** `user install` (not just server/guild install)
   - **Install Setting:** `applications.commands` enabled

@@ -10,12 +10,12 @@ import {
 import { DISCORD_CLIENT_ID, DISCORD_TOKEN } from "../config";
 import * as commands from "./commands";
 import { Dub } from "../database/Dub";
+import { DubStatusChange } from "../database/DubStatusChange";
 import { UserDub } from "../database/UserDub";
 import { User } from "../database/User";
 import { fetchDubStatus } from "../lib/animeschedule";
 import { syncUser } from "../lib";
 import { createLogger } from "../lib/logger";
-import { Op } from "sequelize";
 
 const logger = createLogger("bot");
 
@@ -114,26 +114,21 @@ export default class AniDubBot extends Client {
   // Checks the database for finished dubs and notifies users
   private async _checkDubsDaily() {
     logger.info("Starting daily dub check");
+    await this._notifyUsersDubRolledBack();
     await this._fetchNonReleasedDubs();
 
     const unfinishedDubs = await Dub.findAll({ where: { isReleasing: true } });
-    // Recheck recent transitions so a previously misclassified dub can
-    // recover when AnimeSchedule shows its next episode again.
-    const recentCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const recentCompletedDubs = await Dub.findAll({
+    const completedDubs = await Dub.findAll({
       where: {
         hasDub: true,
         isReleasing: false,
-        updatedAt: { [Op.gte]: recentCutoff },
       },
+      include: [{ model: UserDub, attributes: [], required: true }],
     });
-    const recoveryDubs = recentCompletedDubs.filter(
-      (dub) => dub.updatedAt.getTime() - dub.createdAt.getTime() > 60 * 60 * 1000
-    );
-    const dubsToCheck = [...unfinishedDubs, ...recoveryDubs];
+    const dubsToCheck = [...unfinishedDubs, ...completedDubs];
     logger.info("Loaded dubs for status check", {
       unfinished: unfinishedDubs.length,
-      recovery: recoveryDubs.length,
+      completed: completedDubs.length,
     });
 
     const users = await User.findAll();
@@ -158,27 +153,34 @@ export default class AniDubBot extends Client {
         title: dub.name,
         currentIsReleasing: dub.isReleasing,
       });
+      const previous = {
+        isReleasing: dub.isReleasing,
+        dubbedEpisodes: dub.dubbedEpisodes,
+        totalEpisodes: dub.totalEpisodes,
+        nextAir: dub.nextAir,
+      };
+
       const updated = await fetchDubStatus(media);
       if (!updated) continue;
 
       logger.info("Dub status comparison", {
         anilistId: dub.anilistId,
         title: dub.name,
-        previousIsReleasing: dub.isReleasing,
+        previousIsReleasing: previous.isReleasing,
         updatedIsReleasing: updated.isReleasing,
         dubbedEpisodes: updated.dubbedEpisodes,
         totalEpisodes: updated.totalEpisodes,
         nextAir: updated.nextAir?.toISOString() || null,
       });
 
-      if (dub.isReleasing && !updated.isReleasing) {
+      if (previous.isReleasing && !updated.isReleasing) {
         // The last scheduled episode was excluded from the previous released
         // count. It must have aired before a completion notification is sent.
         const finalEpisodeObserved =
-          dub.totalEpisodes > 0 &&
-          dub.dubbedEpisodes === dub.totalEpisodes - 1 &&
-          dub.nextAir !== null &&
-          new Date(dub.nextAir).getTime() <= Date.now() &&
+          previous.totalEpisodes > 0 &&
+          previous.dubbedEpisodes === previous.totalEpisodes - 1 &&
+          previous.nextAir !== null &&
+          new Date(previous.nextAir).getTime() <= Date.now() &&
           updated.hasDub &&
           updated.dubbedEpisodes >= updated.totalEpisodes;
 
@@ -187,16 +189,87 @@ export default class AniDubBot extends Client {
             anilistId: dub.anilistId,
             title: dub.name,
           });
-          await this._notifyUsersDubFinished(dub);
+          await this._notifyUsersDubFinished(updated);
         } else {
           logger.warn("Skipping unconfirmed dub completion", {
             anilistId: dub.anilistId,
             title: dub.name,
-            previousDubbedEpisodes: dub.dubbedEpisodes,
+            previousDubbedEpisodes: previous.dubbedEpisodes,
             totalEpisodes: dub.totalEpisodes,
           });
         }
       }
+    }
+
+    await this._notifyUsersDubRolledBack();
+  }
+
+  private async _notifyUsersDubRolledBack() {
+    const changes = await DubStatusChange.findAll({
+      where: { isRollback: true, notifiedAt: null },
+      order: [["id", "ASC"]],
+    });
+
+    for (const change of changes) {
+      const dub = await Dub.findByPk(change.dubId);
+      if (!dub) continue;
+
+      const previous = change.previousStatus!;
+      const current = change.currentStatus;
+      const wasComplete = previous.hasDub && !previous.isReleasing &&
+        previous.dubbedEpisodes >= previous.totalEpisodes;
+      const nextAir = current.nextAir
+        ? `\nNext episode: <t:${Math.floor(new Date(current.nextAir).getTime() / 1000)}:F>.`
+        : "";
+      let status = "No dub confirmed";
+      if (current.hasDub) {
+        status = current.isReleasing ? "Still airing" : "Completion unconfirmed";
+        if (!current.isReleasing && current.dubbedEpisodes >= current.totalEpisodes) {
+          status = "Finished";
+        }
+      }
+
+      const embed = new EmbedBuilder()
+        .setTitle("English Dub Status Corrected")
+        .setDescription(
+          `The English dub status for **${dub.name}** was rolled back.\n` +
+          (wasComplete ? "It was previously listed as finished.\n" : "") +
+          `Released episodes: **${previous.dubbedEpisodes}/${previous.totalEpisodes} → ` +
+          `${current.dubbedEpisodes}/${current.totalEpisodes}**.\n` +
+          `Current status: **${status}**.` +
+          nextAir
+        )
+        .setImage(dub.coverImage)
+        .setURL(`https://animeschedule.net/anime/${change.evidence.route}`)
+        .setColor(0xffa500)
+        .setTimestamp(change.createdAt)
+        .setFooter({ text: "AniDub Notifications" });
+
+      const userDubs = await UserDub.findAll({ where: { dubId: dub.id } });
+      let failed = false;
+
+      for (const userDub of userDubs) {
+        const user = await User.findByPk(userDub.userId);
+        if (!user?.discordId || change.notifiedDiscordIds.includes(user.discordId)) continue;
+
+        try {
+          const discordUser = await this.users.fetch(user.discordId);
+          await discordUser.send({ embeds: [embed] });
+        } catch (error) {
+          failed = true;
+          logger.error("Failed to send dub rollback DM", {
+            discordId: user.discordId,
+            changeId: change.id,
+          }, error);
+          continue;
+        }
+
+        await change.update({
+          notifiedDiscordIds: [...change.notifiedDiscordIds, user.discordId],
+        });
+      }
+
+      if (!failed) await change.update({ notifiedAt: new Date() });
     }
   }
 

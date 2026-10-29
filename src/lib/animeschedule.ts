@@ -1,6 +1,7 @@
 import { JSDOM } from "jsdom";
 import { ANIMESCHEDULE_TOKEN } from "../config";
 import { Dub } from "../database/Dub";
+import { DubStatusChange, DubStatusEvidence, DubStatusSnapshot } from "../database/DubStatusChange";
 import { Media } from "../types/anilist";
 import { Anime, AnimeScheduleSearchResponse } from "../types/animeschedule";
 import { repeatableGETRequest } from "./requests";
@@ -120,8 +121,8 @@ const handleAnimeScheduleResponse = async (
   if (!isDubbed) {
     // A missing dub time can be a temporary upstream data change.
     const existing = await Dub.findOne({ where: { anilistId: media.id } });
-    if (existing?.isReleasing) {
-      logger.warn("Keeping airing dub after dub time disappeared", {
+    if (existing?.hasDub) {
+      logger.warn("Keeping known dub after dub time disappeared", {
         anilistId: media.id,
         title,
       });
@@ -139,7 +140,8 @@ const handleAnimeScheduleResponse = async (
       false,
       0,
       totalEpisodes,
-      null
+      null,
+      { language: "en", route: anime.route, status: anime.status }
     );
   }
 
@@ -153,6 +155,7 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
   const title = media.title.english || media.title.romaji!;
   const existing = await Dub.findOne({ where: { anilistId: media.id } });
   const totalEpisodes = anime.episodes ?? media.episodes ?? existing?.totalEpisodes ?? 1;
+  const evidence: DubStatusEvidence = { language: "en", route: anime.route, status: anime.status };
 
   const keepDubStatus = async (reason: string): Promise<Dub> => {
     logger.warn("Dub completion could not be confirmed", {
@@ -166,19 +169,10 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
 
     if (existing) return existing;
 
-    // A historical finished dub has no active release section and no
-    // in-progress state to preserve or notify about.
-    if (anime.status === "Finished") {
-      return createOrUpdateDub(
-        media.id, title, anime.route, media.coverImage.extraLarge,
-        true, false, totalEpisodes, totalEpisodes, null
-      );
-    }
-
     const hasStarted = anime.status !== "Upcoming";
     return createOrUpdateDub(
       media.id, title, anime.route, media.coverImage.extraLarge,
-      hasStarted, hasStarted, 0, totalEpisodes, null
+      hasStarted, hasStarted, 0, totalEpisodes, null, evidence
     );
   };
 
@@ -194,7 +188,7 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
 
   const completeDub = () => createOrUpdateDub(
     media.id, title, anime.route, media.coverImage.extraLarge,
-    true, false, totalEpisodes, totalEpisodes, null
+    true, false, totalEpisodes, totalEpisodes, null, evidence
   );
 
   try {
@@ -204,24 +198,20 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
     if (res.status !== 200) return keepDubStatus(`page returned ${res.status}`);
 
     const document = new JSDOM(res.data).window.document;
-    let dubSection = document.querySelector("h3.release-time-type-dub") as Element | null;
-    if (!dubSection) dubSection = document.querySelector(".release-time-type-dub");
-    if (!dubSection) {
-      dubSection = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5"))
-        .find((el) => /dub/i.test(el.textContent || "")) || null;
-    }
+    const dubSection = Array.from(document.querySelectorAll(".release-time-type-dub"))
+      .find((el) => /\bEnglish\b/i.test(el.getAttribute("title") || ""));
 
     if (!dubSection) {
       logger.warn("No dub section found while scraping dub", {
         route: anime.route,
         anilistId: media.id,
       });
-      return finalEpisodeAired()
-        ? completeDub()
-        : keepDubStatus("no dub release section");
+      return keepDubStatus("no English dub release section");
     }
 
     const dubSectionText = dubSection.textContent?.trim() || "";
+    evidence.dubSectionTitle = dubSection.getAttribute("title")!;
+    evidence.dubSectionText = dubSectionText;
 
     // The heading names the next scheduled episode, or the last episode
     // when it explicitly says that the dub has concluded.
@@ -246,19 +236,20 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
         anilistId: media.id,
         dubSectionText,
       });
+      return keepDubStatus("no English dub episode number");
     }
 
     // A page-wide datetime can belong to the raw or sub schedule.
-    const searchForDatetime = (el: Element | null | undefined) =>
-      el ? (el.querySelector("[datetime]") as Element | null) : null;
-    const nextAir = searchForDatetime(dubSection.parentElement)?.getAttribute("datetime") ||
-      searchForDatetime(dubSection.parentElement?.parentElement)?.getAttribute("datetime") ||
-      null;
+    const nextAir = dubSection.parentElement
+      ?.querySelector("#release-time-dub")?.getAttribute("datetime") || null;
+    evidence.nextAir = nextAir;
     const nextAirDate = nextAir ? new Date(nextAir) : null;
 
     if (!nextAirDate || Number.isNaN(nextAirDate.getTime()) ||
         nextAirDate.getTime() <= Date.now()) {
-      if ((concludedMatch && episode >= totalEpisodes) || finalEpisodeAired()) {
+      if ((concludedMatch && episode >= totalEpisodes) ||
+          (episode === totalEpisodes && nextAirDate &&
+           nextAirDate.getTime() <= Date.now() && finalEpisodeAired())) {
         return completeDub();
       }
       return keepDubStatus("no upcoming dub episode confirmed");
@@ -267,11 +258,7 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
     // The heading is the NEXT dub episode, so it has not aired yet.
     // Recompute from the page even when a previous false completion stored
     // the full season as dubbed.
-    const releasedEpisodes = episode > 0
-      ? Math.min(totalEpisodes, episode - 1)
-      : existing?.isReleasing && existing.dubbedEpisodes < totalEpisodes
-        ? existing.dubbedEpisodes
-        : 0;
+    const releasedEpisodes = Math.min(totalEpisodes, episode - 1);
 
     logger.info("Parsed ongoing dub schedule", {
       anilistId: media.id,
@@ -294,7 +281,8 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
       true,
       releasedEpisodes,
       totalEpisodes,
-      nextAirDate
+      nextAirDate,
+      evidence
     );
   } catch (error) {
     logger.error("Error scraping dub info", { route: anime.route, anilistId: media.id }, error);
@@ -312,46 +300,89 @@ const createOrUpdateDub = async (
   isReleasing: boolean,
   dubbedEpisodes: number,
   totalEpisodes: number,
-  nextAir: Date | null
+  nextAir: Date | null,
+  evidence: DubStatusEvidence
 ): Promise<Dub> => {
   // Always set totalEpisodes to a valid number
   const safeTotalEpisodes =
     typeof totalEpisodes === "number" && totalEpisodes > 0 ? totalEpisodes : 1;
-  const [dub, created] = await Dub.findOrCreate({
-    where: { anilistId },
-    defaults: {
-      anilistId,
-      name,
-      coverImage,
-      animescheduleSlug: slug,
-      hasDub,
-      isReleasing,
-      dubbedEpisodes,
-      totalEpisodes: safeTotalEpisodes,
-      nextAir,
-    },
-  });
+  const current: DubStatusSnapshot = {
+    hasDub,
+    isReleasing,
+    dubbedEpisodes,
+    totalEpisodes: safeTotalEpisodes,
+    nextAir: nextAir ? nextAir.toISOString() : null,
+  };
 
-  if (!created) {
-    logger.debug("Updating existing dub record", {
-      anilistId,
-      name,
-      hasDub,
-      isReleasing,
-      dubbedEpisodes,
-      totalEpisodes: safeTotalEpisodes,
+  const dub = await Dub.sequelize!.transaction(async (transaction) => {
+    const [dub, created] = await Dub.findOrCreate({
+      where: { anilistId },
+      defaults: {
+        anilistId,
+        name,
+        coverImage,
+        animescheduleSlug: slug,
+        hasDub,
+        isReleasing,
+        dubbedEpisodes,
+        totalEpisodes: safeTotalEpisodes,
+        nextAir,
+      },
+      transaction,
     });
-    await dub.update({
-      name,
-      animescheduleSlug: slug,
-      coverImage,
-      hasDub,
-      isReleasing,
-      dubbedEpisodes,
-      totalEpisodes: safeTotalEpisodes,
-      nextAir,
-    });
-  }
+
+    // Serialize status changes so concurrent refreshes record one transition.
+    if (!created) await dub.reload({ transaction, lock: transaction.LOCK.UPDATE });
+
+    const previous: DubStatusSnapshot | null = created ? null : {
+      hasDub: dub.hasDub,
+      isReleasing: dub.isReleasing,
+      dubbedEpisodes: dub.dubbedEpisodes,
+      totalEpisodes: dub.totalEpisodes,
+      nextAir: dub.nextAir ? new Date(dub.nextAir).toISOString() : null,
+    };
+
+    if (!created) {
+      logger.debug("Updating existing dub record", {
+        anilistId,
+        name,
+        hasDub,
+        isReleasing,
+        dubbedEpisodes,
+        totalEpisodes: safeTotalEpisodes,
+      });
+
+      await dub.update({
+        name,
+        animescheduleSlug: slug,
+        coverImage,
+        hasDub,
+        isReleasing,
+        dubbedEpisodes,
+        totalEpisodes: safeTotalEpisodes,
+        nextAir,
+      }, { transaction });
+    }
+
+    if (JSON.stringify(previous) !== JSON.stringify(current)) {
+      const wasComplete = previous !== null && previous.hasDub &&
+        !previous.isReleasing && previous.dubbedEpisodes >= previous.totalEpisodes;
+      const isComplete = hasDub && !isReleasing && dubbedEpisodes >= safeTotalEpisodes;
+      const isRollback = previous !== null && (
+        (wasComplete && !isComplete) || dubbedEpisodes < previous.dubbedEpisodes
+      );
+
+      await DubStatusChange.create({
+        dubId: dub.id,
+        previousStatus: previous,
+        currentStatus: current,
+        evidence,
+        isRollback,
+      }, { transaction });
+    }
+
+    return dub;
+  });
 
   logger.info("Persisted dub status", {
     anilistId,
