@@ -202,6 +202,18 @@ const scrapeDubSchedule = async (anime: Anime, media: Media): Promise<Dub> => {
       .find((el) => /\bEnglish\b/i.test(el.getAttribute("title") || ""));
 
     if (!dubSection) {
+      // Finished shows have no countdown section, so a stored complete dub is already correct.
+      if (anime.status === "Finished" && existing && !existing.isReleasing &&
+          existing.dubbedEpisodes >= totalEpisodes) {
+        logger.debug("Finished dub already complete", { route: anime.route, anilistId: media.id });
+        return existing;
+      }
+      // The page drops the dub countdown once the final dub episode has aired. Wait a week
+      // past the final air date so a delayed episode can get its new countdown first.
+      if (finalEpisodeAired() &&
+          new Date(existing!.nextAir!).getTime() <= Date.now() - 7 * 24 * 60 * 60 * 1000) {
+        return completeDub();
+      }
       logger.warn("No dub section found while scraping dub", {
         route: anime.route,
         anilistId: media.id,

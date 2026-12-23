@@ -113,6 +113,20 @@ test("a passed final air date with a missing section cannot confirm completion",
   assert.equal(changes.length, 0);
 });
 
+test("a final episode a week overdue with no section completes the dub", async () => {
+  const lastAir = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const result = await fetchSchedule(previous(11, lastAir), null, null);
+  assert.equal(result.dubbedEpisodes, 12);
+  assert.equal(result.isReleasing, false);
+});
+
+test("a finished, complete dub with no section stays complete", async () => {
+  const result = await fetchSchedule(previous(12, null, false), null, null);
+  assert.equal(result.dubbedEpisodes, 12);
+  assert.equal(result.isReleasing, false);
+  assert.equal(changes.length, 0);
+});
+
 test("rollback history keeps the previous count and English schedule evidence", async () => {
   const nextAir = new Date(Date.now() + 86400000);
   await fetchSchedule(previous(12, null, false), 8, nextAir);
