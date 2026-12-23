@@ -97,7 +97,6 @@ app.get("/oauth2/callback", async (req, res) => {
     const user = await User.findOne({ where: { nonce: state } });
 
     if (!user) return res.status(404).send("User not found");
-    if (user.accessToken) return res.status(400).send("User already linked");
 
     const tokenResponse = await fetchAccessToken(code);
     const responseData = tokenResponse.data ?? {};

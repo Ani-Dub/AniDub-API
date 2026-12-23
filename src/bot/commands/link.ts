@@ -26,20 +26,14 @@ const execute = async (
     where: { discordId: interaction.user.id },
   });
 
-  // If the user is already linked, inform them and exit.
-  if (existingUser?.accessToken) {
-    await interaction.reply({
-      flags: [MessageFlags.Ephemeral],
-      content: "Your account is already linked.",
-    });
-    return;
-  }
-
   const nonce = crypto.randomUUID();
 
   // Create a new user now so we can link them to the interaction.
   // Prevents people from linking to discord accounts they don't own.
-  if (!existingUser) {
+  // Existing users get a fresh nonce so they can relink (e.g. after losing their browser token).
+  if (existingUser) {
+    await existingUser.update({ nonce });
+  } else {
     await User.create({
       discordId: interaction.user.id,
       nonce,
